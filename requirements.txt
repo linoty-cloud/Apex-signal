@@ -1,0 +1,5 @@
+stremalit
+yfinance
+pandas
+numpy
+ploty
