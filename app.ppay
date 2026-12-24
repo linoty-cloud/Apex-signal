@@ -1,0 +1,172 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+
+st.set_page_config(page_title="Apex Signals", layout="wide")
+st.title("Apex Signals")
+
+# ---------- Sidebar ----------
+symbol = st.sidebar.text_input("Symbol (BTC-USD, ETH-USD, AAPL, TSLA)", "BTC-USD")
+timeframe = st.sidebar.selectbox("Timeframe", ["15m", "1d", "1wk"], index=1)
+rr = st.sidebar.slider("Reward to risk (TP = risk x this)", 1.0, 5.0, 2.0, 0.5)
+lookback = st.sidebar.slider("Swing lookback (candles)", 5, 50, 20)
+fee_pct = st.sidebar.number_input("Fee per trade (%)", 0.0, 1.0, 0.1, 0.01)
+
+period_map = {"15m": "55d", "1d": "2y", "1wk": "10y"}
+
+@st.cache_data(ttl=300)
+def load(sym, tf):
+    df = yf.download(sym, period=period_map[tf], interval=tf, progress=False, auto_adjust=True)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna()
+
+df = load(symbol, timeframe)
+
+if df.empty:
+    st.error("No data found. Check the symbol.")
+    st.stop()
+
+# ---------- Strategy: support/resistance sweep ----------
+# Long: price wicks below the recent swing low, then closes back above it.
+# Short: price wicks above the recent swing high, then closes back below it.
+df["swing_low"] = df["Low"].rolling(lookback).min().shift(1)
+df["swing_high"] = df["High"].rolling(lookback).max().shift(1)
+
+df["long_sig"] = (df["Low"] < df["swing_low"]) & (df["Close"] > df["swing_low"])
+df["short_sig"] = (df["High"] > df["swing_high"]) & (df["Close"] < df["swing_high"])
+
+# ---------- Backtest ----------
+def backtest(data):
+    trades = []
+    i = lookback + 1
+    n = len(data)
+    while i < n - 1:
+        row = data.iloc[i]
+        side = None
+        if row["long_sig"]:
+            side = "long"
+        elif row["short_sig"]:
+            side = "short"
+        if side is None:
+            i += 1
+            continue
+
+        entry = data.iloc[i + 1]["Open"]
+        if side == "long":
+            stop = row["Low"]
+            risk = entry - stop
+            tp = entry + risk * rr
+        else:
+            stop = row["High"]
+            risk = stop - entry
+            tp = entry - risk * rr
+
+        if risk <= 0:
+            i += 1
+            continue
+
+        result = None
+        exit_i = i + 1
+        for j in range(i + 1, n):
+            c = data.iloc[j]
+            if side == "long":
+                hit_stop = c["Low"] <= stop
+                hit_tp = c["High"] >= tp
+            else:
+                hit_stop = c["High"] >= stop
+                hit_tp = c["Low"] <= tp
+            if hit_stop:
+                result = -1.0
+                exit_i = j
+                break
+            if hit_tp:
+                result = rr
+                exit_i = j
+                break
+
+        if result is None:
+            break
+
+        fee_in_r = (2 * fee_pct / 100 * entry) / risk
+        trades.append({
+            "time": data.index[i + 1],
+            "side": side,
+            "entry": entry,
+            "stop": stop,
+            "tp": tp,
+            "R": result - fee_in_r,
+        })
+        i = exit_i + 1
+
+    return pd.DataFrame(trades)
+
+trades = backtest(df)
+
+# ---------- Latest signal ----------
+st.subheader("Latest signal")
+last = df.iloc[-1]
+if last["long_sig"] or last["short_sig"]:
+    side = "LONG" if last["long_sig"] else "SHORT"
+    entry = float(last["Close"])
+    if side == "LONG":
+        stop = float(last["Low"])
+        tp = entry + (entry - stop) * rr
+    else:
+        stop = float(last["High"])
+        tp = entry - (stop - entry) * rr
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Signal", side)
+    c2.metric("Entry", f"{entry:,.2f}")
+    c3.metric("Stop loss", f"{stop:,.2f}")
+    c4.metric("Take profit", f"{tp:,.2f}")
+else:
+    st.info("No fresh signal on the latest candle. Wait for a sweep and close back inside.")
+
+# ---------- Chart ----------
+fig = go.Figure(data=[go.Candlestick(
+    x=df.index, open=df["Open"], high=df["High"],
+    low=df["Low"], close=df["Close"], name="Price")])
+longs = df[df["long_sig"]]
+shorts = df[df["short_sig"]]
+fig.add_trace(go.Scatter(x=longs.index, y=longs["Low"], mode="markers",
+    marker=dict(symbol="triangle-up", size=10, color="lime"), name="Long signal"))
+fig.add_trace(go.Scatter(x=shorts.index, y=shorts["High"], mode="markers",
+    marker=dict(symbol="triangle-down", size=10, color="red"), name="Short signal"))
+fig.update_layout(height=550, xaxis_rangeslider_visible=False, template="plotly_dark")
+st.plotly_chart(fig, use_container_width=True)
+
+# ---------- Backtest results ----------
+st.subheader("Backtest results")
+if trades.empty:
+    st.warning("No completed trades in this data.")
+else:
+    wins = (trades["R"] > 0).sum()
+    total = len(trades)
+    win_rate = wins / total * 100
+    total_r = trades["R"].sum()
+    equity = trades["R"].cumsum()
+    drawdown = (equity - equity.cummax()).min()
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Trades", total)
+    m2.metric("Win rate", f"{win_rate:.1f}%")
+    m3.metric("Total R", f"{total_r:.2f}")
+    m4.metric("Max drawdown (R)", f"{drawdown:.2f}")
+
+    eq = go.Figure(go.Scatter(y=equity.values, mode="lines", name="Equity (R)"))
+    eq.update_layout(height=300, template="plotly_dark", title="Equity curve in R")
+    st.plotly_chart(eq, use_container_width=True)
+
+    if total_r > 0 and total >= 30:
+        st.success("Confirmation: positive after fees on 30+ trades. Still test other symbols before trusting it.")
+    elif total < 30:
+        st.warning("Not enough trades to trust this result. Try a longer timeframe or another symbol.")
+    else:
+        st.error("No confirmation: this setup loses after fees on this data.")
+
+    st.dataframe(trades.tail(20))
+
+st.caption("Not financial advice. Backtests do not guarantee future results.")
